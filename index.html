@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#06080e">
+<title>CarPilot Link</title>
+<style>
+  :root { --bg:#06080e; --panel:#171b27; --fg:#f4f6fa; --dim:#8791a6; --acc:#00c4ff; --ok:#3cdc82; --warn:#ffbe28; --bad:#ff4040; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.4 system-ui,sans-serif;
+         padding:max(16px,env(safe-area-inset-top)) 16px 24px; max-width:480px; margin-inline:auto; }
+  h1 { font-size:20px; margin:4px 0 2px; letter-spacing:.12em; }
+  p.sub { margin:0 0 18px; color:var(--dim); font-size:14px; }
+  button { width:100%; padding:18px; border:0; border-radius:14px; background:var(--acc); color:#001018;
+           font-size:18px; font-weight:700; }
+  button.off { background:var(--panel); color:var(--fg); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:16px 0; }
+  .card { background:var(--panel); border-radius:14px; padding:12px 14px; }
+  .card b { display:block; font-size:24px; font-variant-numeric:tabular-nums; }
+  .card span { color:var(--dim); font-size:12px; letter-spacing:.08em; text-transform:uppercase; }
+  .status { display:flex; align-items:center; gap:10px; margin:14px 0; }
+  .dot { width:12px; height:12px; border-radius:50%; background:var(--bad); flex:none; }
+  .dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); }
+  label.row { display:flex; justify-content:space-between; align-items:center; padding:10px 2px; color:var(--dim); }
+  input[type=checkbox] { width:22px; height:22px; accent-color:var(--acc); }
+  #log { font:12px/1.5 ui-monospace,monospace; color:var(--dim); min-height:3em; }
+  .note { color:var(--dim); font-size:13px; margin-top:18px; }
+</style>
+</head>
+<body>
+<h1>CARPILOT LINK</h1>
+<p class="sub">Schickt GPS, Tempolimit, Uhrzeit und Akkustand an dein Display.</p>
+
+<button id="btn">Mit CarPilot verbinden</button>
+
+<div class="status"><div class="dot" id="dBle"></div><div id="tBle">Nicht verbunden</div></div>
+<div class="status"><div class="dot" id="dGps"></div><div id="tGps">GPS inaktiv</div></div>
+
+<div class="grid">
+  <div class="card"><span>Tempo</span><b id="vSpeed">--</b></div>
+  <div class="card"><span>Limit (OSM)</span><b id="vLimit">--</b></div>
+  <div class="card"><span>Richtung</span><b id="vHead">--</b></div>
+  <div class="card"><span>Akku</span><b id="vBat">--</b></div>
+</div>
+
+<label class="row">Tempolimit aus OpenStreetMap laden <input type="checkbox" id="optLimit" checked></label>
+<label class="row">Bildschirm anlassen <input type="checkbox" id="optWake" checked></label>
+<div id="log"></div>
+
+<p class="note">Diese Seite muss im Vordergrund geoeffnet bleiben (Bildschirm kann dunkel geschaltet
+werden, solange "Bildschirm anlassen" aktiv ist und die Seite sichtbar bleibt). Das Tempolimit stammt aus
+OpenStreetMap und ist eine Orientierung, kein Ersatz fuer die Beschilderung.</p>
+
+<script>
+const SERVICE = "c4a10001-7b5e-4d3a-9f21-0a6c5d8e1b00";
+const DATA    = "c4a10002-7b5e-4d3a-9f21-0a6c5d8e1b00";
+
+const $ = id => document.getElementById(id);
+let device = null, ch = null, wake = null, sending = false;
+let fix = null;                       // letzte GPS-Position
+let lastHeading = -1;
+let limit = 0;                        // 0 unbekannt, 255 kein Limit
+let battery = { level:255, charging:false };
+let lastLimitQ = { lat:0, lon:0, t:0, busy:false };
+let watchId = null;
+
+function log(m) { $("log").textContent = new Date().toLocaleTimeString() + "  " + m; }
+
+// ---------------------------------------------------------------- Bluetooth
+async function connect() {
+  if (!navigator.bluetooth) {
+    log("Web Bluetooth fehlt: Chrome auf Android nutzen (iPhone: Bluefy-App).");
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters:[{ services:[SERVICE] }] });
+    device.addEventListener("gattserverdisconnected", onDisc);
+    await openGatt();
+    startGps();
+    startWake();
+    startBattery();
+    $("btn").textContent = "Trennen"; $("btn").classList.add("off");
+  } catch (e) { log("Verbindung: " + e.message); }
+}
+
+async function openGatt() {
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SERVICE);
+  ch = await svc.getCharacteristic(DATA);
+  setBle(true);
+  log("Verbunden mit " + device.name);
+}
+
+let retry = 0;
+async function onDisc() {
+  setBle(false); ch = null;
+  if (!device || $("btn").dataset.manual) return;
+  const wait = Math.min(1000 * 2 ** retry++, 10000);
+  log("Getrennt, neuer Versuch in " + Math.round(wait / 1000) + " s");
+  setTimeout(async () => {
+    try { await openGatt(); retry = 0; } catch (e) { onDisc(); }
+  }, wait);
+}
+
+function disconnect() {
+  $("btn").dataset.manual = "1";
+  if (device && device.gatt.connected) device.gatt.disconnect();
+  device = null; ch = null;
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  if (wake) { wake.release(); wake = null; }
+  setBle(false); setGps("", "GPS inaktiv");
+  $("btn").textContent = "Mit CarPilot verbinden"; $("btn").classList.remove("off");
+  delete $("btn").dataset.manual;
+}
+
+$("btn").addEventListener("click", () => (device ? disconnect() : connect()));
+
+function setBle(on) {
+  $("dBle").className = "dot" + (on ? " ok" : "");
+  $("tBle").textContent = on ? "Verbunden mit CarPilot" : (device ? "Verbinde neu..." : "Nicht verbunden");
+}
+function setGps(cls, text) { $("dGps").className = "dot " + cls; $("tGps").textContent = text; }
+
+// ---------------------------------------------------------------- GPS
+function startGps() {
+  if (watchId !== null) return;
+  watchId = navigator.geolocation.watchPosition(onPos, e => setGps("", "GPS: " + e.message),
+    { enableHighAccuracy:true, maximumAge:0, timeout:15000 });
+}
+
+function dist(a, b) {                                   // Haversine in Metern
+  const R = 6371000, r = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * r, dLon = (b.lon - a.lon) * r;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+
+function onPos(p) {
+  const c = p.coords, now = p.timestamp;
+  let v = c.speed;                                      // m/s oder null
+  const cur = { lat:c.latitude, lon:c.longitude, t:now };
+  if ((v === null || Number.isNaN(v)) && fix) {
+    const dt = (now - fix.t) / 1000;
+    v = dt > 0 ? dist(fix, cur) / dt : 0;
+  }
+  if (v === null || Number.isNaN(v)) v = 0;
+  if (typeof c.heading === "number" && !Number.isNaN(c.heading) && v > 1.5) lastHeading = Math.round(c.heading);
+  fix = { ...cur, speed:v * 3.6, acc:Math.round(c.accuracy || 0), alt:Math.round(c.altitude || 0), at:Date.now() };
+  setGps(fix.acc <= 50 ? "ok" : "warn", "GPS " + (fix.acc <= 50 ? "ok" : "ungenau") + " (" + fix.acc + " m)");
+  $("vSpeed").textContent = Math.round(fix.speed) + " km/h";
+  $("vHead").textContent = lastHeading >= 0 ? lastHeading + "°" : "--";
+  maybeFetchLimit(cur);
+  send();
+}
+
+// ---------------------------------------------------------------- Tempolimit (Overpass / OSM)
+function parseMax(tags) {
+  let m = tags.maxspeed;
+  if (!m) return 0;
+  m = String(m).toLowerCase().trim();
+  if (m === "none" || m === "de:motorway") return 255;
+  if (m === "de:urban") return 50;
+  if (m === "de:rural") return 100;
+  if (m === "walk" || m === "de:living_street") return 7;
+  const n = parseInt(m, 10);
+  if (Number.isNaN(n)) return 0;
+  return m.includes("mph") ? Math.round(n * 1.609) : n;
+}
+
+async function maybeFetchLimit(cur) {
+  if (!$("optLimit").checked) { limit = 0; $("vLimit").textContent = "--"; return; }
+  const q = lastLimitQ;
+  const moved = dist(q, cur);
+  const age = Date.now() - q.t;
+  if (q.busy || (moved < 60 && age < 30000) || age < 6000) return;
+  q.busy = true; q.lat = cur.lat; q.lon = cur.lon; q.t = Date.now();
+  const query = `[out:json][timeout:8];way(around:22,${cur.lat},${cur.lon})["highway"]["maxspeed"];out tags 6;`;
+  try {
+    const r = await fetch("https://overpass-api.de/api/interpreter?data=" + encodeURIComponent(query));
+    const j = await r.json();
+    const vals = (j.elements || []).map(e => parseMax(e.tags)).filter(x => x > 0);
+    limit = vals.length ? vals[0] : 0;
+  } catch (e) { /* offline: letzten Wert behalten */ }
+  q.busy = false;
+  $("vLimit").textContent = limit === 0 ? "--" : (limit === 255 ? "frei" : limit);
+}
+
+// ---------------------------------------------------------------- Akku + Display wach
+async function startBattery() {
+  try {
+    const b = await navigator.getBattery();
+    const upd = () => { battery = { level:Math.round(b.level * 100), charging:b.charging };
+                        $("vBat").textContent = battery.level + "%" + (b.charging ? " +" : ""); };
+    b.addEventListener("levelchange", upd); b.addEventListener("chargingchange", upd); upd();
+  } catch (e) { /* nicht unterstuetzt */ }
+}
+
+async function startWake() {
+  try { if ($("optWake").checked && "wakeLock" in navigator) wake = await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && device) startWake(); });
+
+// ---------------------------------------------------------------- Senden
+function packet() {
+  const b = new ArrayBuffer(17), d = new DataView(b);
+  const gpsOk = fix && (Date.now() - fix.at) < 5000 && fix.acc < 100;
+  d.setUint8(0, (gpsOk ? 1 : 0) | (battery.charging ? 2 : 0) | 4);
+  d.setUint16(1, gpsOk ? Math.min(65535, Math.round(fix.speed * 10)) : 0, true);
+  d.setUint16(3, lastHeading >= 0 ? lastHeading : 0xFFFF, true);
+  d.setUint8(5, limit);
+  d.setUint8(6, battery.level);
+  d.setUint16(7, fix ? Math.min(65535, fix.acc) : 0, true);
+  d.setInt16(9, fix ? fix.alt : 0, true);
+  d.setUint32(11, Math.floor(Date.now() / 1000), true);
+  d.setInt16(15, -new Date().getTimezoneOffset(), true);
+  return b;
+}
+
+async function send() {
+  if (!ch || sending) return;
+  sending = true;
+  try { await ch.writeValueWithoutResponse(packet()); } catch (e) { /* naechster Versuch kommt */ }
+  sending = false;
+}
+setInterval(send, 1000);                                  // Heartbeat, auch ohne neues GPS
+</script>
+</body>
+</html>
